@@ -12,13 +12,13 @@ const REPO = process.env.LB_REPO || 'GonzaloFuentes1/tetris-ga-leaderboard';
 const TOKEN = process.env.HF_TOKEN;
 const SEEDS = (process.env.EVAL_SEEDS || '').split(',').map(Number).filter(Number.isFinite).slice(0, 8);
 const CAP = 20000; // pieces per side in a battle
-// Level benchmark: 10 secret games per level, up to 10,000 pieces each,
+// Level benchmark: 20 secret games per level, up to 10,000 pieces each,
 // measured in lines cleared per game. The games come from the secret seeds.
 const LEVEL_CAP = 10000;
-const LEVEL_SEEDS = (() => { const r = T.rng((SEEDS[0] || 1) ^ 0x5eed); return Array.from({ length: 10 }, () => Math.floor(r() * 1e9)); })();
-const BENCH = 'lines-10x10000+battle-send012-20k';
-// Battle: 12 secret games against each bot give a steadier starting Elo.
-const BATTLE_SEEDS = (() => { const r = T.rng((SEEDS[1] || 2) ^ 0xba77); return Array.from({ length: 12 }, () => Math.floor(r() * 1e9)); })();
+const LEVEL_SEEDS = (() => { const r = T.rng((SEEDS[0] || 1) ^ 0x5eed); return Array.from({ length: 20 }, () => Math.floor(r() * 1e9)); })();
+const BENCH = 'lines-20x10000+elo-bots-24';
+// Battle: 24 secret games against each bot, the same count the bots' own Elo uses.
+const BATTLE_SEEDS = (() => { const r = T.rng((SEEDS[1] || 2) ^ 0xba77); return Array.from({ length: 24 }, () => Math.floor(r() * 1e9)); })();
 const TAG = '[submission]';
 const KEEP = 50;   // people kept on each benchmark
 // Each person keeps their best agent on every benchmark: the four levels by
@@ -27,7 +27,6 @@ const BOARDS = ['classic', 'sz', 'garbage', 'chaos', 'battle'];
 const BOARD_NAMES = { classic: 'Classic', sz: 'S/Z storm', garbage: 'Rising garbage', chaos: 'Chaos', battle: 'Battle' };
 const onBoard = (e, b) => (e.boards || BOARDS).includes(b);
 const metric = (e, b) => b === 'battle' ? ((e.battle && e.battle.elo) || 0) : ((e.levels && e.levels[b] && e.levels[b].lines) || 0);
-const K = 24;      // Elo step for games between people
 const API = `https://huggingface.co/api/datasets/${REPO}`;
 
 async function hf(path, opts = {}) {
@@ -95,21 +94,17 @@ const BOTS = require('./pool.json').agents.map(b => ({ name: b.name, elo: b.batt
 // against the 10 bots (whose Elo is fixed, 12 games each), then plays one battle against
 // each person on the Battle board. Their Elo changes are returned and only
 // applied if the new agent takes a place on the Battle board.
-function eloFor(agent, board, user) {
-  const updates = [];
+// Elo is a performance rating against the 10 bots, whose Elo is fixed: 24
+// secret battles against each. It does not depend on who submitted before or
+// in what order, and it does not drift as more people arrive, so every entry
+// stays on the bots' scale. (It replaced one battle per person with sequential
+// K updates, which depended on arrival order.) `updates` stays empty.
+function eloFor(agent) {
   let pts = 0, games = 0, oppElo = 0;
   BOTS.forEach(b => BATTLE_SEEDS.forEach(sd => { pts += T.battle(agent, b, sd, 'classic', CAP); games++; oppElo += b.elo; }));
   const p = Math.min(0.97, Math.max(0.03, pts / games));
-  let elo = oppElo / games + 400 * Math.log10(p / (1 - p));
-  board.entries.filter(e => e.user !== user && onBoard(e, 'battle')).forEach(e => {
-    const other = { weights: e.weights, ev: T.makeEvaluator(e.spec) };
-    const r = T.battle(agent, other, SEEDS[2], 'classic', CAP);
-    const oe = (e.battle && e.battle.elo) || 1500;
-    const exp = 1 / (1 + Math.pow(10, (oe - elo) / 400));
-    elo += K * (r - exp);
-    updates.push([e, Math.round(oe - K * (r - exp))]);
-  });
-  return { elo: Math.round(elo), updates };
+  const elo = oppElo / games + 400 * Math.log10(p / (1 - p));
+  return { elo: Math.round(elo), updates: [] };
 }
 
 // Places one evaluated submission on the board and returns the reply text.
@@ -138,7 +133,7 @@ function place(board, agent, user, d) {
   const lines = T.LEVELS.map(l => `| ${l.name} | ${levels[l.id].lines} | ${levels[l.id].pieces} |`).join('\n');
   const why = (won.length ? `It is now your best on: ${won.join(', ')}.` : 'It did not beat your agents already on the leaderboard, or did not make a top ' + KEEP + '.')
     + (stays.length ? ` Your earlier agents keep: ${stays.join('; ')}.` : '');
-  return (`**${agent.name}** by @${user} · ${agent.arch}\n\n| Level | Lines per game | Pieces per game |\n|---|---|---|\n${lines}\n\nAverages over 10 secret games of up to ${LEVEL_CAP.toLocaleString('en')} pieces per level. Battle Elo: **${elo}**. ` + why);
+  return (`**${agent.name}** by @${user} · ${agent.arch}\n\n| Level | Lines per game | Pieces per game |\n|---|---|---|\n${lines}\n\nAverages over 20 secret games of up to ${LEVEL_CAP.toLocaleString('en')} pieces per level. Battle Elo: **${elo}**, from 24 secret battles against each of the 10 bots. ` + why);
 }
 
 async function loadBoard() {
@@ -179,11 +174,11 @@ People's agents in [Tetris GA](https://huggingface.co/spaces/GonzaloFuentes1/tet
 |---|---|---|---|---|
 ${rows || '| | No submissions yet | | | |'}
 
-Bots on the same Elo scale: ${bots}. Elo comes from head-to-head games against the bots and the people above.
+Bots on the same Elo scale: ${bots}. Elo comes from 24 secret battles against each bot, so it does not depend on who submitted before.
 
 ## Levels (top 10)
 
-Lines cleared per game, averaged over 10 secret games of up to 10,000 pieces on that level. Surviving longer and clearing more both raise it. The full lists are in the Space.
+Lines cleared per game, averaged over 20 secret games of up to 10,000 pieces on that level. Surviving longer and clearing more both raise it. The full lists are in the Space.
 
 ${levelTables}
 
