@@ -252,6 +252,111 @@
   // one standing wins; if both reach maxPieces, the higher score wins.
   // a and b are { weights, ev }. Returns 1 if a wins, 0 if b wins, 0.5 on a draw.
   var SEND = [0, 0, 0, 1, 2];
+  // Same battle, with what happened on each side. battle() below is unchanged
+  // for everyone else (the arena, the ladder); training uses this one to
+  // compute a reward formula from the players' stats.
+  function battleStats(a, b, seed, levelId, maxPieces) {
+    var ga = new Game(seed, levelId), gb = new Game(seed, levelId), sentA = 0, sentB = 0, result;
+    while (true) {
+      var ra = ga.over || ga.pieces >= maxPieces ? null : ga.step(a.weights, a.ev);
+      var rb = gb.over || gb.pieces >= maxPieces ? null : gb.step(b.weights, b.ev);
+      if (ra && SEND[ra.cleared]) { gb.receive(SEND[ra.cleared]); sentA += SEND[ra.cleared]; }
+      if (rb && SEND[rb.cleared]) { ga.receive(SEND[rb.cleared]); sentB += SEND[rb.cleared]; }
+      if (ga.over !== gb.over) { result = ga.over ? 0 : 1; break; }
+      if ((ga.over || ga.pieces >= maxPieces) && (gb.over || gb.pieces >= maxPieces)) {
+        result = ga.score > gb.score ? 1 : ga.score < gb.score ? 0 : 0.5; break;
+      }
+    }
+    return { result: result, a: { pieces: ga.pieces, lines: ga.lines, score: ga.score, sent: sentA },
+      b: { pieces: gb.pieces, lines: gb.lines, score: gb.score, sent: sentB } };
+  }
+  // The stats of one battle as seen by player a: what a reward formula reads.
+  function battleVars(st, cap) {
+    return { result: st.result, win: st.result === 1 ? 1 : 0, draw: st.result === 0.5 ? 1 : 0,
+      loss: st.result === 0 ? 1 : 0, pieces: st.a.pieces, opp_pieces: st.b.pieces,
+      lines: st.a.lines, opp_lines: st.b.lines, sent: st.a.sent, received: st.b.sent,
+      score: st.a.score, opp_score: st.b.score, cap: cap };
+  }
+
+  // ---------- reward formulas ----------
+  // People write the reward as a formula, not code: numbers, the listed
+  // variables, + - * /, parentheses and min(), max(), abs(). It is parsed here
+  // into a small tree, so nothing else can run.
+  var REWARD_VARS = {
+    score: ['score', 'lines', 'pieces', 'cap'],
+    battle: ['result', 'win', 'draw', 'loss', 'pieces', 'opp_pieces', 'lines', 'opp_lines',
+      'sent', 'received', 'score', 'opp_score', 'cap']
+  };
+  var REWARD_FNS = { min: Math.min, max: Math.max, abs: Math.abs };
+  function compileReward(src, mode) {
+    var allowed = REWARD_VARS[mode];
+    if (!allowed) throw new Error('unknown reward mode ' + mode);
+    src = String(src || '').trim();
+    if (!src) throw new Error('The formula is empty.');
+    if (src.length > 200) throw new Error('Keep the formula under 200 characters.');
+    var toks = [], re = /\s*(?:(\d+(?:\.\d+)?(?:e[+-]?\d+)?|\.\d+)|([a-z_][a-z0-9_]*)|(\S))/gi, m, pos = 0;
+    re.lastIndex = 0;
+    while (pos < src.length && (m = re.exec(src))) {
+      if (m.index !== pos && src.slice(pos, m.index).trim()) throw new Error('Unexpected text in the formula.');
+      pos = re.lastIndex;
+      if (m[1] !== undefined) toks.push({ t: 'n', v: parseFloat(m[1]) });
+      else if (m[2] !== undefined) toks.push({ t: 'id', v: m[2].toLowerCase() });
+      else if ('+-*/(),'.indexOf(m[3]) >= 0) toks.push({ t: m[3] });
+      else throw new Error('"' + m[3] + '" is not allowed: use numbers, variables, + - * / ( ) and min, max, abs.');
+    }
+    var i = 0;
+    function peek() { return toks[i] || { t: 'end' }; }
+    function take(t) { var k = peek(); if (k.t !== t) throw new Error('Expected "' + t + '" in the formula.'); i++; return k; }
+    function expr() {
+      var n = term();
+      while (peek().t === '+' || peek().t === '-') { var op = toks[i++].t, r = term(); n = { op: op, a: n, b: r }; }
+      return n;
+    }
+    function term() {
+      var n = unary();
+      while (peek().t === '*' || peek().t === '/') { var op = toks[i++].t, r = unary(); n = { op: op, a: n, b: r }; }
+      return n;
+    }
+    function unary() {
+      if (peek().t === '-') { i++; return { op: 'neg', a: unary() }; }
+      if (peek().t === '+') { i++; return unary(); }
+      return atom();
+    }
+    function atom() {
+      var k = peek();
+      if (k.t === 'n') { i++; return { op: 'num', v: k.v }; }
+      if (k.t === '(') { i++; var e = expr(); take(')'); return e; }
+      if (k.t === 'id') {
+        i++;
+        if (Object.prototype.hasOwnProperty.call(REWARD_FNS, k.v)) {
+          take('('); var args = [expr()];
+          while (peek().t === ',') { i++; args.push(expr()); }
+          take(')');
+          if (k.v === 'abs' && args.length !== 1) throw new Error('abs() takes one value.');
+          return { op: 'fn', f: REWARD_FNS[k.v], args: args };
+        }
+        if (allowed.indexOf(k.v) < 0) throw new Error('Unknown variable "' + k.v + '". Available: ' + allowed.join(', ') + '.');
+        return { op: 'var', v: k.v };
+      }
+      throw new Error(k.t === 'end' ? 'The formula ends too early.' : 'Unexpected "' + k.t + '" in the formula.');
+    }
+    var tree = expr();
+    if (i < toks.length) throw new Error('Unexpected "' + (toks[i].v || toks[i].t) + '" in the formula.');
+    function ev(n, vars) {
+      switch (n.op) {
+        case 'num': return n.v;
+        case 'var': return vars[n.v];
+        case 'neg': return -ev(n.a, vars);
+        case '+': return ev(n.a, vars) + ev(n.b, vars);
+        case '-': return ev(n.a, vars) - ev(n.b, vars);
+        case '*': return ev(n.a, vars) * ev(n.b, vars);
+        case '/': var d = ev(n.b, vars); return d === 0 ? 0 : ev(n.a, vars) / d;
+        default: return n.f.apply(null, n.args.map(function (x) { return ev(x, vars); }));
+      }
+    }
+    return function (vars) { var v = ev(tree, vars); return isFinite(v) ? v : 0; };
+  }
+
   function battle(a, b, seed, levelId, maxPieces) {
     var ga = new Game(seed, levelId), gb = new Game(seed, levelId);
     while (true) {
@@ -348,7 +453,7 @@
       var mix = rate >= 1 || rand() < rate;
       var child = mix ? cross(pop[ab[0]], pop[ab[1]], kind, rand) : pop[ab[0]].slice(), len = child.length;
       for (j = 0; j < len; j++) {
-        if (rand() < opts.mutationProb) child[j] += gauss(rand) * opts.mutationPower;
+        if (rand() < opts.mutationProb) child[j] += gauss(rand) * opts.mutationPower * (opts.mutationScales ? opts.mutationScales[j] : 1);
       }
       out.push(child);
     }
@@ -453,7 +558,12 @@
     }
     var idx = [], keys = [], i;
     for (i = 0; i < FEATURES.length; i++) if (spec.use[i]) { idx.push(i); keys.push('f' + i); }
-    var rules = (spec.rules || []).map(function (r, k) { keys.push('r' + k); return compileRule(r.code); });
+    // A broken rule says which one it is, so the message makes sense outside the Rules tab.
+    var rules = (spec.rules || []).map(function (r, k) {
+      keys.push('r' + k);
+      try { return compileRule(r.code); }
+      catch (err) { throw new Error('Rule ' + (k + 1) + (r.name ? ' ("' + r.name + '")' : '') + ': ' + err.message); }
+    });
     if (spec.bias) keys.push('bias');
     if (keys.length > MAX_FEATURES) throw new Error('At most ' + MAX_FEATURES + ' features in total; this agent has ' + keys.length + '.');
     if (!keys.length) throw new Error('Pick at least one feature.');
@@ -494,7 +604,8 @@
     ACTIVATIONS: Object.keys(ACTS), paramCount: paramCount, compileRule: compileRule,
     defaultSpec: defaultSpec, makeEvaluator: makeEvaluator,
     W: W, H: H, LEVELS: LEVELS, SHAPES: SHAPES, NAMES: NAMES, ROTATIONS: ROTATIONS, FEATURES: FEATURES,
-    rng: rng, dexp: dexp, dtanh: dtanh, features: features, placements: placements, Game: Game, play: play, battle: battle, SEND: SEND,
+    rng: rng, dexp: dexp, dtanh: dtanh, battleStats: battleStats, battleVars: battleVars,
+    compileReward: compileReward, REWARD_VARS: REWARD_VARS, features: features, placements: placements, Game: Game, play: play, battle: battle, SEND: SEND,
     randomWeights: randomWeights, nextGeneration: nextGeneration, SELECTIONS: SELECTIONS, CROSSOVERS: CROSSOVERS
   };
 });
